@@ -46,10 +46,12 @@ To avoid PostgreSQL `28P01` authentication errors, align the local `postgres` us
 ~~~bash
 export BTCPAY_POSTGRES="User ID=postgres;Password=regtestpass;Host=127.0.0.1;Port=5432;Database=btcpay_regtest"
 
+~~~
+---
 ## Verified RegTest End-to-End Test Results
 
-1. Live Endpoint Output (/plugins/digital-penny-bin)
-
+### 1. Live Endpoint Output (/plugins/digital-penny-bin)
+~~~text
 Digital Penny Bin Plugin is active and running!
 Current bin: $0.63
 Recorded sequences: 3
@@ -57,7 +59,8 @@ seq=1 | raw=$2.10 | delta=$0.90 | bin=$0.05 | rolled=True | src=http
 seq=2 | raw=$2.10 | delta=$0.90 | bin=$0.95 | rolled=False | src=invoice_paidInFull:2rYrr4WPBad1jGDT1Jvbdx
 seq=3 | raw=$2.32 | delta=$0.68 | bin=$0.63 | rolled=True | src=invoice_markedComplete:6Nr2ecKLEBqoXMQcmv2LRo
 
-2. PostgreSQL Tables (btcpay_regtest)
+### 2. PostgreSQL Tables (btcpay_regtest)
+~~~text
 Inspect dpb_ledger_entries and dpb_seen_invoices:
 
 PGPASSWORD=regtestpass psql -h 127.0.0.1 -p 5432 -U postgres -d btcpay_regtest \
