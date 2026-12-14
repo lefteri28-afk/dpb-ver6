@@ -85,7 +85,10 @@ bitcoin-cli -regtest -named sendtoaddress \
   fee_rate=1 && \
 bitcoin-cli -regtest generatetoaddress 1 "$(bitcoin-cli -regtest getnewaddress)"
 
-### Building, Submodules & BTCPay Server Plugin Development
+---
+
+## Building, Submodules & BTCPay Server Plugin Development
+
 See the BTCPay Server plugin documentation for full developer guidance.
 
 Requirements
