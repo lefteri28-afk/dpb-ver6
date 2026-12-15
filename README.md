@@ -83,14 +83,15 @@ invoice_id,event_name,seen_at
 
 ### 3. RegTest bitcoin-cli Tips
 On RegTest, fee estimation may fail (error code: -6: Fee estimation failed. Fallbackfee is disabled.) unless you pass -named with fee_rate or enable fallback fees:
+```bash
 
 bitcoin-cli -regtest -named sendtoaddress \
   address="<BCRT_ADDRESS>" \
   amount=<BTC_AMOUNT> \
   fee_rate=1 && \
 bitcoin-cli -regtest generatetoaddress 1 "$(bitcoin-cli -regtest getnewaddress)"
-~~~
 
+```
 ---
 
 ## Building, Submodules & BTCPay Server Plugin Development
