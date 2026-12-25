@@ -451,4 +451,11 @@ $RECYCLE.BIN/
 !.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
-!.vscode/extensions.json
+!.vscode/extensions.jsonvenv/
+**/__pycache__/
+*.pyc
+*.bak
+*.save
+*.save.*
+dist/
+dotnet-install.sh
