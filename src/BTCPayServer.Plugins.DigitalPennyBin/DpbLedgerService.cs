@@ -1,307 +1,170 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
-using System.Text;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Logging;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Data;
 using Npgsql;
 
 namespace BTCPayServer.Plugins.DigitalPennyBin;
 
-public class DpbLedgerService
+public enum DpbTxType { ISSUE, TRANSFER, REDEEM, SETTLE, REVERSE }
+public enum DpbTxStatus { PENDING, POSTED, FAILED, REVERSED }
+
+public sealed record LedgerLeg(Guid AccountId, long DeltaMinor, string LegRole);
+
+public sealed record LedgerCommand(
+    Guid TxId,
+    DpbTxType TxType,
+    string IdempotencyKey,
+    string SourceSystem,
+    string? SourceEventId,
+    Guid? ReversesTxId,
+    IReadOnlyList<LedgerLeg> Legs,
+    string MetadataJson = "{}"
+);
+
+public sealed record LedgerResult(Guid TxId, bool AlreadyExists, DpbTxStatus Status);
+
+public sealed class DpbLedgerService
 {
-    private const decimal Step = 1.00m;
+    private readonly NpgsqlDataSource _dataSource;
 
-    private readonly object _lock = new();
-    private readonly List<string> _entries = new();
-    private readonly ILogger<DpbLedgerService> _logger;
-    private readonly string? _connectionString;
+    public DpbLedgerService(NpgsqlDataSource dataSource) => _dataSource = dataSource;
 
-    private decimal _currentBin = 0.00m;
-    private int _nextSeq = 1;
-    private bool _initialized;
-
-    public DpbLedgerService(IConfiguration configuration, ILogger<DpbLedgerService> logger)
+    public async Task<LedgerResult> ExecuteAsync(LedgerCommand cmd, CancellationToken ct = default)
     {
-        _logger = logger;
-        _connectionString = ResolveConnectionString(configuration);
-    }
+        if (cmd.Legs.Count < 2)
+            throw new ArgumentException("A balanced ledger command requires at least two legs.");
 
-    private static string? ResolveConnectionString(IConfiguration configuration)
-    {
-        string? envPostgres = Environment.GetEnvironmentVariable("BTCPAY_POSTGRES");
-        if (!string.IsNullOrWhiteSpace(envPostgres))
-            return envPostgres;
+        long net = 0;
+        foreach (var leg in cmd.Legs)
+            net = checked(net + leg.DeltaMinor);
 
-        return configuration["BTCPAY_POSTGRES"]
-            ?? configuration["Postgres"]
-            ?? configuration["ConnectionStrings:Postgres"];
-    }
+        if (net != 0)
+            throw new InvalidOperationException($"Unbalanced postings: sum={net} (must be 0).");
 
-    private void EnsureInitializedLocked()
-    {
-        if (_initialized)
-            return;
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
 
-        if (string.IsNullOrWhiteSpace(_connectionString))
+        Guid? existingId = null;
+        DpbTxStatus existingStatus = DpbTxStatus.POSTED;
+
+        const string findSql = """
+            SELECT tx_id, status
+            FROM dpb_transactions
+            WHERE idempotency_key = @idem
+            FOR UPDATE;
+            """;
+        await using (var findCmd = new NpgsqlCommand(findSql, conn, tx))
         {
-            _initialized = true;
-            _logger.LogWarning("DigitalPennyBin running in memory-only mode; no PostgreSQL connection string found.");
-            return;
+            findCmd.Parameters.AddWithValue("idem", cmd.IdempotencyKey);
+            await using var reader = await findCmd.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct))
+            {
+                existingId = reader.GetGuid(0);
+                existingStatus = Enum.Parse<DpbTxStatus>(reader.GetString(1));
+            }
+        } // reader closed here
+
+        if (existingId is Guid foundTxId)
+        {
+            await tx.CommitAsync(ct);
+            return new LedgerResult(foundTxId, AlreadyExists: true, Status: existingStatus);
         }
 
-        try
+        var lockedAccountIds = cmd.Legs.Select(l => l.AccountId).Distinct().OrderBy(id => id).ToArray();
+        const string lockAcctsSql = """
+            SELECT account_id
+            FROM dpb_accounts
+            WHERE account_id = ANY(@ids)
+            ORDER BY account_id
+            FOR UPDATE;
+            """;
+        var foundAccounts = new HashSet<Guid>();
+        await using (var lockCmd = new NpgsqlCommand(lockAcctsSql, conn, tx))
         {
-            using var conn = new NpgsqlConnection(_connectionString);
-            conn.Open();
-
-            using (var createCmd = conn.CreateCommand())
-            {
-                createCmd.CommandText = """
-                    CREATE TABLE IF NOT EXISTS dpb_ledger_entries (
-                        seq INTEGER PRIMARY KEY,
-                        raw_amount NUMERIC(18, 2) NOT NULL,
-                        delta_amount NUMERIC(18, 2) NOT NULL,
-                        bin_after NUMERIC(18, 2) NOT NULL,
-                        rolled BOOLEAN NOT NULL,
-                        source_tag TEXT NULL,
-                        formatted_line TEXT NOT NULL,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                    );
-
-                    CREATE TABLE IF NOT EXISTS dpb_seen_invoices (
-                        invoice_id TEXT PRIMARY KEY,
-                        event_name TEXT NOT NULL,
-                        seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                    );
-                    """;
-                createCmd.ExecuteNonQuery();
-            }
-
-            _entries.Clear();
-            _currentBin = 0.00m;
-            int maxSeq = 0;
-
-            using (var selectCmd = conn.CreateCommand())
-            {
-                selectCmd.CommandText = "SELECT seq, formatted_line, bin_after FROM dpb_ledger_entries ORDER BY seq ASC;";
-                using var reader = selectCmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    int seq = reader.GetInt32(0);
-                    string line = reader.GetString(1);
-                    decimal binAfter = decimal.Round(reader.GetDecimal(2), 2, MidpointRounding.AwayFromZero);
-
-                    _entries.Add(line);
-                    _currentBin = binAfter;
-                    if (seq > maxSeq)
-                        maxSeq = seq;
-                }
-            }
-
-            _nextSeq = Math.Max(maxSeq, _entries.Count) + 1;
-            _initialized = true;
-
-            _logger.LogInformation(
-                "DigitalPennyBin loaded {Count} persisted sequences from PostgreSQL (next seq: {NextSeq}, current bin: ${Bin:0.00}).",
-                _entries.Count,
-                _nextSeq,
-                _currentBin);
+            lockCmd.Parameters.AddWithValue("ids", lockedAccountIds);
+            await using var reader = await lockCmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                foundAccounts.Add(reader.GetGuid(0));
         }
-        catch (Exception ex)
+
+        if (foundAccounts.Count != lockedAccountIds.Length)
+            throw new InvalidOperationException("One or more posting accounts do not exist.");
+
+        const string insertTxSql = """
+            INSERT INTO dpb_transactions (
+                tx_id, tx_type, status, idempotency_key, source_system, source_event_id, reverses_tx_id, metadata
+            )
+            VALUES (
+                @tx_id, @tx_type, @status, @idem, @source_system, @source_event_id, @reverses_tx_id, @metadata::jsonb
+            )
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING tx_id;
+            """;
+        Guid insertedTxId;
+        await using (var insTx = new NpgsqlCommand(insertTxSql, conn, tx))
         {
-            _logger.LogError(ex, "DigitalPennyBin failed to initialize PostgreSQL persistence; will retry on next operation.");
+            insTx.Parameters.AddWithValue("tx_id", cmd.TxId);
+            insTx.Parameters.AddWithValue("tx_type", cmd.TxType.ToString());
+            insTx.Parameters.AddWithValue("status", DpbTxStatus.POSTED.ToString());
+            insTx.Parameters.AddWithValue("idem", cmd.IdempotencyKey);
+            insTx.Parameters.AddWithValue("source_system", cmd.SourceSystem);
+            insTx.Parameters.AddWithValue("source_event_id", (object?)cmd.SourceEventId ?? DBNull.Value);
+            insTx.Parameters.AddWithValue("reverses_tx_id", (object?)cmd.ReversesTxId ?? DBNull.Value);
+            insTx.Parameters.AddWithValue("metadata", string.IsNullOrWhiteSpace(cmd.MetadataJson) ? "{}" : cmd.MetadataJson);
+
+            var scalar = await insTx.ExecuteScalarAsync(ct);
+            if (scalar is null)
+            {
+                await tx.RollbackAsync(ct);
+                return new LedgerResult(cmd.TxId, AlreadyExists: true, Status: DpbTxStatus.POSTED);
+            }
+            insertedTxId = (Guid)scalar;
         }
-    }
 
-    public bool TryRecordInvoiceOnce(string invoiceId, string eventName, decimal rawAmount)
-    {
-        if (string.IsNullOrWhiteSpace(invoiceId) || rawAmount <= 0m)
-            return false;
+        const string insertPostingSql = """
+            INSERT INTO dpb_postings (tx_id, account_id, delta_minor, leg_role)
+            VALUES (@tx_id, @account_id, @delta_minor, @leg_role);
+            """;
 
-        string tag = $"{eventName}:{invoiceId}";
+        const string upsertBalSql = """
+            INSERT INTO dpb_account_balances (account_id, available_minor, pending_minor, updated_at)
+            VALUES (@account_id, @delta_minor, 0, now())
+            ON CONFLICT (account_id) DO UPDATE
+            SET available_minor = dpb_account_balances.available_minor + EXCLUDED.available_minor,
+                updated_at      = now();
+            """;
 
-        lock (_lock)
+        foreach (var leg in cmd.Legs)
         {
-            EnsureInitializedLocked();
+            await using var pCmd = new NpgsqlCommand(insertPostingSql, conn, tx);
+            pCmd.Parameters.AddWithValue("tx_id", insertedTxId);
+            pCmd.Parameters.AddWithValue("account_id", leg.AccountId);
+            pCmd.Parameters.AddWithValue("delta_minor", leg.DeltaMinor);
+            pCmd.Parameters.AddWithValue("leg_role", leg.LegRole);
+            await pCmd.ExecuteNonQueryAsync(ct);
 
-            decimal normalizedRaw = decimal.Round(rawAmount, 2, MidpointRounding.AwayFromZero);
-            if (normalizedRaw <= 0m)
-                return false;
-
-            var (delta, nextBin, rolled, line) = ComputeNextEntryLocked(normalizedRaw, overrideBin: null, sourceTag: tag);
-
-            if (string.IsNullOrWhiteSpace(_connectionString))
-            {
-                _entries.Add(line);
-                _currentBin = nextBin;
-                _nextSeq++;
-                return true;
-            }
-
-            try
-            {
-                using var conn = new NpgsqlConnection(_connectionString);
-                conn.Open();
-                using var tx = conn.BeginTransaction();
-
-                int seenRows;
-                using (var seenCmd = conn.CreateCommand())
-                {
-                    seenCmd.Transaction = tx;
-                    seenCmd.CommandText = """
-                        INSERT INTO dpb_seen_invoices (invoice_id, event_name)
-                        VALUES (@invoiceId, @eventName)
-                        ON CONFLICT (invoice_id) DO NOTHING;
-                        """;
-                    seenCmd.Parameters.AddWithValue("invoiceId", invoiceId);
-                    seenCmd.Parameters.AddWithValue("eventName", eventName);
-                    seenRows = seenCmd.ExecuteNonQuery();
-                }
-
-                if (seenRows == 0)
-                {
-                    tx.Commit();
-                    return false;
-                }
-
-                int seqToUse = _nextSeq;
-                using (var ledgerCmd = conn.CreateCommand())
-                {
-                    ledgerCmd.Transaction = tx;
-                    ledgerCmd.CommandText = """
-                        INSERT INTO dpb_ledger_entries (seq, raw_amount, delta_amount, bin_after, rolled, source_tag, formatted_line)
-                        VALUES (@seq, @rawAmount, @deltaAmount, @binAfter, @rolled, @sourceTag, @formattedLine);
-                        """;
-                    ledgerCmd.Parameters.AddWithValue("seq", seqToUse);
-                    ledgerCmd.Parameters.AddWithValue("rawAmount", normalizedRaw);
-                    ledgerCmd.Parameters.AddWithValue("deltaAmount", delta);
-                    ledgerCmd.Parameters.AddWithValue("binAfter", nextBin);
-                    ledgerCmd.Parameters.AddWithValue("rolled", rolled);
-                    ledgerCmd.Parameters.AddWithValue("sourceTag", tag);
-                    ledgerCmd.Parameters.AddWithValue("formattedLine", line);
-                    ledgerCmd.ExecuteNonQuery();
-                }
-
-                tx.Commit();
-
-                _entries.Add(line);
-                _currentBin = nextBin;
-                _nextSeq = seqToUse + 1;
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "DigitalPennyBin failed to atomically record invoice {InvoiceId} ({EventName}) in PostgreSQL.", invoiceId, eventName);
-                return false;
-            }
+            await using var bCmd = new NpgsqlCommand(upsertBalSql, conn, tx);
+            bCmd.Parameters.AddWithValue("account_id", leg.AccountId);
+            bCmd.Parameters.AddWithValue("delta_minor", leg.DeltaMinor);
+            await bCmd.ExecuteNonQueryAsync(ct);
         }
-    }
 
-    public string Apply(decimal? amount = null, decimal? bin = null, bool reset = false, string? sourceTag = null)
-    {
-        lock (_lock)
+        if (cmd.TxType == DpbTxType.REVERSE && cmd.ReversesTxId is Guid origId)
         {
-            EnsureInitializedLocked();
-
-            if (reset)
-            {
-                if (!string.IsNullOrWhiteSpace(_connectionString))
-                {
-                    try
-                    {
-                        using var conn = new NpgsqlConnection(_connectionString);
-                        conn.Open();
-                        using var cmd = conn.CreateCommand();
-                        cmd.CommandText = "TRUNCATE TABLE dpb_ledger_entries, dpb_seen_invoices RESTART IDENTITY;";
-                        cmd.ExecuteNonQuery();
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "DigitalPennyBin failed to reset PostgreSQL ledger tables.");
-                        throw;
-                    }
-                }
-
-                _entries.Clear();
-                _currentBin = 0.00m;
-                _nextSeq = 1;
-            }
-
-            if (amount.HasValue)
-            {
-                decimal normalizedRaw = decimal.Round(amount.Value, 2, MidpointRounding.AwayFromZero);
-                if (normalizedRaw < 0m)
-                    throw new ArgumentOutOfRangeException(nameof(amount), "Amount cannot be negative.");
-
-                var (delta, nextBin, rolled, line) = ComputeNextEntryLocked(normalizedRaw, bin, sourceTag);
-                int seqToUse = _nextSeq;
-
-                if (!string.IsNullOrWhiteSpace(_connectionString))
-                {
-                    try
-                    {
-                        using var conn = new NpgsqlConnection(_connectionString);
-                        conn.Open();
-                        using var cmd = conn.CreateCommand();
-                        cmd.CommandText = """
-                            INSERT INTO dpb_ledger_entries (seq, raw_amount, delta_amount, bin_after, rolled, source_tag, formatted_line)
-                            VALUES (@seq, @rawAmount, @deltaAmount, @binAfter, @rolled, @sourceTag, @formattedLine);
-                            """;
-                        cmd.Parameters.AddWithValue("seq", seqToUse);
-                        cmd.Parameters.AddWithValue("rawAmount", normalizedRaw);
-                        cmd.Parameters.AddWithValue("deltaAmount", delta);
-                        cmd.Parameters.AddWithValue("binAfter", nextBin);
-                        cmd.Parameters.AddWithValue("rolled", rolled);
-                        cmd.Parameters.AddWithValue("sourceTag", string.IsNullOrWhiteSpace(sourceTag) ? DBNull.Value : sourceTag);
-                        cmd.Parameters.AddWithValue("formattedLine", line);
-                        cmd.ExecuteNonQuery();
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "DigitalPennyBin failed to persist sequence {Seq} to PostgreSQL.", seqToUse);
-                        throw;
-                    }
-                }
-
-                _entries.Add(line);
-                _currentBin = nextBin;
-                _nextSeq = seqToUse + 1;
-            }
-
-            var sb = new StringBuilder();
-            sb.AppendLine("Digital Penny Bin Plugin is active and running!");
-            sb.AppendLine($"Current bin: ${_currentBin:0.00}");
-            sb.AppendLine($"Recorded sequences: {_entries.Count}");
-            foreach (var entry in _entries)
-            {
-                sb.AppendLine(entry);
-            }
-            return sb.ToString();
+            const string markRevSql = """
+                UPDATE dpb_transactions
+                SET status = 'REVERSED'
+                WHERE tx_id = @orig_id AND status = 'POSTED';
+                """;
+            await using var rCmd = new NpgsqlCommand(markRevSql, conn, tx);
+            rCmd.Parameters.AddWithValue("orig_id", origId);
+            await rCmd.ExecuteNonQueryAsync(ct);
         }
-    }
 
-    private (decimal Delta, decimal NextBin, bool Rolled, string FormattedLine) ComputeNextEntryLocked(
-        decimal normalizedRaw,
-        decimal? overrideBin,
-        string? sourceTag)
-    {
-        decimal remainder = normalizedRaw % Step;
-        decimal delta = remainder == 0m
-            ? 0.00m
-            : decimal.Round(Step - remainder, 2, MidpointRounding.AwayFromZero);
-
-        decimal startBin = overrideBin.HasValue
-            ? decimal.Round(Math.Clamp(overrideBin.Value, 0.00m, 0.99m), 2, MidpointRounding.AwayFromZero)
-            : _currentBin;
-
-        decimal sum = startBin + delta;
-        bool rolled = sum >= Step;
-        decimal nextBin = rolled
-            ? decimal.Round(sum - Step, 2, MidpointRounding.AwayFromZero)
-            : decimal.Round(sum, 2, MidpointRounding.AwayFromZero);
-
-        string suffix = string.IsNullOrWhiteSpace(sourceTag) ? string.Empty : $" | src={sourceTag}";
-        string line = $"seq={_nextSeq} | raw=${normalizedRaw:0.00} | delta=${delta:0.00} | bin=${nextBin:0.00} | rolled={rolled}{suffix}";
-        return (delta, nextBin, rolled, line);
+        await tx.CommitAsync(ct);
+        return new LedgerResult(insertedTxId, AlreadyExists: false, Status: DpbTxStatus.POSTED);
     }
 }
